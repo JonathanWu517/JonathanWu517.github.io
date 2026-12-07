@@ -4,8 +4,8 @@ titleEn: "SuperMimic: Algorithm Design, Inputs and Outputs, and MDP/POMDP"
 date: 2026-11-20
 tags: [论文精读, 人形机器人, 强化学习, 世界模型, 运动控制]
 tagsEn: [Paper Reading, Humanoid Robots, Reinforcement Learning, World Models, Motion Control]
-description: "从 MDP/POMDP 定义出发，逐步解释 SuperMimic 的状态、目标、动作、奖励、动力学学习和 BPTT 策略优化，并对照官方代码说明输入输出与训练部署流程。"
-descriptionEn: "A detailed reading of SuperMimic's MDP/POMDP, tensor contracts, learned dynamics, BPTT policy optimization, and training-to-deployment workflow, checked against a pinned official code revision."
+description: "从三个功能模块与四个核心 MLP 出发，深入解释网络结构、三类 loss、闭环 BPTT 和速度接口扩展，并对照论文实验与固定版代码分析模型偏差和复现边界。"
+descriptionEn: "An in-depth reading of the four core MLPs, three learning objectives, closed-loop BPTT, and velocity interfaces, with experimental evidence and implementation caveats."
 ---
 
 # SuperMimic：算法设计、输入输出与 MDP/POMDP 精读
@@ -20,7 +20,9 @@ Qiayuan Liao、Yiyang Shao、Junfeng Long、Kevin Zakka、Roberto Horowitz、Pie
 
 *中文译本由用户提供，排版为 16 页；英文原文为 19 页。本笔记的原文页码均对应英文 PDF。*
 
-**阅读导航：[算法全貌](#design) · [MDP/POMDP](#mdp) · [输入输出](#io) · [奖励与终止](#reward) · [训练循环](#training) · [如何改变 PPO](#rl) · [代码差异](#code) · [真机部署](#deployment)**
+**阅读导航：[算法全貌](#design) · [网络数量](#networks) · [MDP/POMDP](#mdp) · [输入输出](#io) · [奖励与终止](#reward) · [训练循环](#training) · [闭环梯度推导](#closed-loop-gradient) · [如何改变 PPO](#rl) · [代码差异](#code) · [真机部署](#deployment) · [速度接口](#interfaces) · [实验证据](#evidence)**
+
+*深化更新：2026-12-07。结合用户提供的架构与 loss 讨论，新增网络计数、参数更新路径、闭环梯度推导、多接口扩展和实验证据审查。以下仍以固定版本论文与代码区分事实、教学推导和待验证判断。*
 
 **先回答最容易误解的问题：SuperMimic 没有把强化学习替换掉。它仍是基于模型的强化学习（model-based RL），仍然训练策略去最大化长期奖励。它主要改变的是：用什么环境产生策略学习轨迹，以及怎样计算策略改进的梯度。** 原先在刚体仿真器里大量采样、用 PPO 估计策略梯度；现在学习一个可微动力学替身，在其中生成短轨迹，并用 BPTT 直接对想象回报求导。
 
@@ -57,6 +59,23 @@ Qiayuan Liao、Yiyang Shao、Junfeng Long、Kevin Zakka、Roberto Horowitz、Pie
 | 真机不知道完整物理上下文 | 模型/critic 用特权信息，actor 用传感器历史 | 训练可以更充分，部署输入更可获取 | 历史窗口只是有限记忆，不保证恢复全部隐状态 |
 
 </div>
+
+### 1.1 三个功能模块，为什么对应四个核心 MLP？ {#networks}
+
+<figure class="sm-framework">
+  <a href="/paper-reading/supermimic/overall-framework.svg" target="_blank" rel="noopener" aria-label="在新窗口查看 SuperMimic 总体框架高清图">
+    <img src="/paper-reading/supermimic/overall-framework.svg" width="1600" height="1520" alt="SuperMimic 总体框架：上方为仿真采集、模型拟合和策略改进循环；中间展开 Motion Encoder、Shared Decoder、Dynamics 和 Critic 四个网络，区分前向数据与回报梯度；下方为仅运行 actor 的部署路径。">
+  </a>
+  <figcaption>总体框架（本文原创重绘，依据论文 v2 Fig. 2、§3 和附录 A–D）。实线为前向数据，橙色虚线概括回报到 actor 的反向梯度；虚线不代表绕过模型直接计算梯度。四个编号框对应四个核心 MLP，灰色框为数据或解析计算。点击查看高清矢量图。</figcaption>
+</figure>
+
+**World Model、Actor、Critic 是按职责划分的三个模块；MLP 数量取决于每个模块怎样实现。** 按论文 Table A.4，单一 motion-tracking 接口有四个核心 MLP：一个 dynamics、一个 motion encoder、一个 shared decoder、一个 value network。其中 actor 由 encoder 和 decoder 两个网络组成，不能把 actor 当作额外的第五个网络。
+
+它们分别解决四个问题：encoder 从参考窗口提取运动意图；decoder 根据意图和本体历史决定控制；dynamics 预测控制后的身体响应；critic 估计该任务下状态的长期价值。每个网络在 32 个想象步之间复用同一组参数，时间展开不会产生 32 份独立网络。
+
+论文的 world model 还包含 reward、observation 和 termination 等功能 head，但 **head 不必是一个神经网络**。固定版代码用解析函数实现这些 head；动力学模块也把解析积分包在 MLP 外面。因此“world model 的输出是下一状态”是模块级描述，“dynamics MLP 输出 35 维速度增量”是实现级描述，两者不冲突。
+
+训练中的四个网络，最终部署 motion tracking 时只保留 encoder 与 decoder。网络层数、功能模块数、loss 项数、导出的文件数是四种不同计数口径。
 
 ## 二、它的强化学习问题是什么：严格区分 MDP 和 POMDP {#mdp}
 
@@ -339,6 +358,22 @@ WorldModelEnv.step(action [B,29])
 
 **固定参数不等于 `detach()` 整个模块输出。** 如果把 dynamics 的下一状态逐步 detach，跨时间梯度就没了；如果对整个动力学前向使用 no_grad，连动作如何影响下一状态的梯度也没了。
 
+### 5.5 四个网络，为什么只需要三类核心 loss？
+
+把参数拆成 dynamics 的 ω、motion encoder 的 θenc、shared decoder 的 θdec，以及 critic 的 ψ。三类优化分别是：最小化 LWM 更新 ω；最小化 −Ĵ 更新 θenc 与 θdec；最小化 LV 更新 ψ。多接口还可能加入 latent alignment 等辅助项，“三类核心 loss”不表示所有配置都只有三个标量损失。
+
+**Motion encoder 没有独立的重建目标，decoder 也没有一个对应的参考 action 标签。** 二者通过同一个控制目标联合学习。encoder 的梯度来自“latent 如何改变 action，action 如何改变未来状态，未来状态如何改变回报”这条链路。32 维瓶颈并不自动产生具有语义标签的运动空间；tanh 只规定输出范围，不能据此把它解释成 VAE 或假定存在 KL 正则。
+
+不能把三类 loss 相加后对所有参数无差别更新：actor 若能通过修改 dynamics 提高想象分数，会破坏物理预测；actor 若能通过修改 critic 权重提高末端 value，也不等于控制改善。反过来，critic 回归若沿轨迹更新 actor，会把“估计价值”与“改变被估计对象”混在一起。阶段性固定参数与 detach 监督副本，正是为了控制这些路径。
+
+### 5.6 为什么用多步拟合，仍不能保证 32 步想象准确？
+
+逐步输入真实状态的一步监督，只要求模型在真实状态附近预测下一帧。自回归拟合则从真实起点出发，把自己的预测继续输入，因此后续误差会反传到更早的预测。它能暴露短时累积误差，并促使模型在训练窗口内适应自己产生的偏差。
+
+但模型拟合与策略优化之间仍有两个差距。首先，论文模型窗口 k=8，策略窗口 H=32，监督范围短于使用范围。其次，拟合阶段执行日志动作，策略阶段执行当前 actor 新产生的动作；即使起点一样，路径也会分开。因此论文关于长 rollout 稳定的观察，不是任意动作和状态下长期准确的证明。持续采集新策略数据、从真实 replay 状态重启想象和限制 H，都在缓解这一问题。
+
+旧策略的数据仍可监督相同的身体动力学，但“标签仍然有效”不等于“对当前策略同样有用”。如果旧数据覆盖不到当前策略频繁访问的接触状态，模型仍然缺少相应监督。这也是模型要在训练循环中持续更新的原因。
+
 ## 六、BPTT 与 critic 如何把想象轨迹变成学习信号 {#bptt}
 
 ### 6.1 actor 优化的代理目标
@@ -381,6 +416,58 @@ critic 将想象轨迹的奖励和价值递推混合。令 V<sub>t</sub>=V<sub>�
 λ=0 时主要使用一步自举，λ=1 时沿这条短轨迹累积到末端自举。代码先计算固定 targets，再做 5 轮、每轮 4 个 minibatch 价值回归。critic 的目标来自**想象轨迹**，它不是额外真实长程数据带来的准确保证。
 
 这里 GAE 用于价值函数拟合。actor 仍对 Ĵ 直接反传，没有因此引入 PPO 的概率比和 clipped surrogate。类似地，actor 更新末端 value 时应固定 ψ、保留 ∂V/∂ŝ，而不是让 actor loss 通过改变 critic 参数“抬高分数”。
+
+### 6.4 把闭环依赖完整写出来 {#closed-loop-gradient}
+
+*本节为依据论文式 (2) 的教学推导，不是作者新增的算法公式。*
+
+只写 θ → a₀ → ŝ₁ → ŝ₂，容易漏掉“预测状态改变下一次动作”这条反馈。为了让历史策略也满足递推描述，用 yₜ 表示想象环境的扩展变量：预测身体状态、观测历史、上一动作和参考进度等。给定采样上下文及噪声后，将整个一步过程记为 Fω：
+
+<div class="sm-equation">
+<math display="block"><mtext>aₜ = πθ(yₜ)，yₜ₊₁ = Fω(yₜ, aₜ)</mtext></math>
+<math display="block"><mtext>Dₜ = ∂yₜ/∂θ，D₀ = 0</mtext></math>
+<math display="block"><mtext>daₜ/dθ = πθ,θ + πθ,y Dₜ</mtext></math>
+<math display="block"><mtext>Dₜ₊₁ = (Fω,y + Fω,a πθ,y)Dₜ + Fω,a πθ,θ</mtext></math>
+</div>
+
+这里 πθ,θ 表示固定输入 y 时策略对参数的偏导，πθ,y 表示策略对输入的偏导；F 的下标也表示相应偏导。D₀=0 是因为本次从 replay 抽到的初始状态被当作固定数据，不对它的历史生成过程求导。
+
+递推中的 **Fω,y Dₜ** 传播已有身体变化，**Fω,a πθ,y Dₜ** 传播策略对变化的反馈，**Fω,a πθ,θ** 注入当前时间步直接由参数变化造成的动作影响。遗漏中间项，就把闭环控制器误当成了一串事先固定的动作。BPTT 通过自动微分计算这些贡献，实际实现不需要显式构造完整 Jacobian 矩阵。
+
+相对参考姿态、解析观测构造、历史移位和 PD setpoint 映射也在这条链路中。原始参考表可以是常量，但“相对当前身体”的目标特征随预测状态变化；如果在这里随意 detach，也会改变 actor 实际获得的梯度。
+
+### 6.5 软终止除了给未来奖励打折，还提供什么梯度？
+
+设 Qₜ=∂ĉₜ/∂θ，pₜ₊₁ 为软终止输出。对存活递推求导可得：
+
+<div class="sm-equation">
+<math display="block"><mtext>Q₀ = 0，Qₜ₊₁ = (1−pₜ₊₁)Qₜ − ĉₜ ∂pₜ₊₁/∂θ</mtext></math>
+<math display="block"><mtext>∂(ĉₜ r̂ₜ₊₁)/∂θ = Qₜ r̂ₜ₊₁ + ĉₜ ∂r̂ₜ₊₁/∂θ</mtext></math>
+</div>
+
+后一式有两条路径：让存活条件下的即时行为得分更高；以及通过降低前面的失败倾向保留后面的收益。如果把存活权重转成 bool 或 detach，只留下奖励路径，就丢掉了第二类信号。由于此处沿用“先计 reward、再更新 survival”的约定，本次失败对后续奖励和末端价值产生衰减。
+
+平滑也有代价。sigmoid 在阈值附近敏感，在远离阈值时饱和；ε 太小会使有用梯度集中在很窄的区域，太大又会让软边界偏离真实硬终止。即使软目标提高，也应回到真实仿真测量硬失败率，不能把软终止输出当成校准过的摔倒风险。
+
+### 6.6 critic 不仅补一个数值，也改变 actor 的改进方向
+
+末端项对 actor 的梯度可写成：
+
+<div class="sm-equation">
+<math display="block"><mtext>∂(γᴴĉᴴVψ(yᴴ))/∂θ = γᴴ[QᴴVψ(yᴴ) + ĉᴴ(∂Vψ/∂yᴴ)Dᴴ]</mtext></math>
+</div>
+
+这里将 critic 实际使用的状态、目标和上下文视为 y 的函数。ψ 固定，但 V 对输入的导数仍参与训练。critic 不只是告诉策略“32 步后的分数是多少”，还告诉它“把末端状态往哪个方向改变，预期长程回报更高”。
+
+因此，critic 的数值误差和局部导数误差都值得关注。将 H 加长能减少对末端自举的依赖，却增加模型偏差累积、反传存储和 Jacobian 连乘的不稳定风险。H=32 是论文在具体模型与硬件条件下的实证选择，不是对任何机器人都成立的最佳时域。
+
+### 6.7 为什么预测准确，也可能给出错误控制梯度？
+
+一个教学反例是：真实标量转移 f(a)=a，代理 f̂(a)=a+ε sin(ka)。任意动作上的预测偏差都不超过 ε，但代理导数为 1+εk cos(ka)。即使 ε 很小，较大的 k 仍能使导数大幅偏离 1，甚至方向相反。这个反例只说明函数值误差不能单独约束导数误差，不是在断言论文模型具有这种波动。
+
+这揭示了 SuperMimic 对模型的双重要求：既要提供足够可信的预测，又要提供有用的局部导数。论文的状态预测误差验证前一项；PPO-WM 与 BPTT 的对照从控制效果上间接支持后一项，但没有证明模型 Jacobian 处处准确。想象回报持续上涨、真实仿真回报停滞，是值得优先排查的模型利用信号。
+
+进一步的验证可以在同一真实状态上施加小动作扰动，对照模型与仿真器预测的响应方向，并分开统计空中、稳定支撑和接触切换阶段。接触模式切换附近未必有稳定的经典导数，因此要扫描扰动尺度，并把这种比较当作局部响应诊断。此为建议实验，本次未执行。
 
 ## 七、它究竟如何“替代强化学习”：实际替代的是 PPO 路径 {#rl}
 
@@ -571,12 +658,88 @@ ONNX 的 motion wrapper 输入为 obs 与 time_step；obs 已包含 actor 所需
 
 </details>
 
+## 十一、速度指令如何接入同一个控制器？ {#interfaces}
+
+### 11.1 双接口的六个 MLP，应在哪个版本下计数？
+
+按论文附录 B、C 的实例化，在 motion encoder、shared decoder、dynamics、motion critic 四个核心 MLP 之外，增加 velocity encoder 与 velocity critic，合计六个。两个接口共享 dynamics 与 decoder，各有自己的 encoder 和 critic。**这是论文双接口的计数；第八节固定代码 runner 使用共享 critic，不能把六网络结构直接套到它的默认启动结果。** 若更换为学习式 reward 等 head，网络数量还会变化。
+
+论文 velocity encoder 的输入包含归一化速度指令 (vₓ, vᵧ, ωz) 和最近 10 帧观测的特征，隐藏层为 256→256，输出同样是 tanh 约束的 32 维 latent。速度命令本身没有指定步态、抬脚顺序或全身姿态；encoder 需要选择一个能让 decoder 达成命令的运动表示。对应 critic 按速度任务的目标估值，输出仍是一个标量。
+
+### 11.2 换一个 encoder，为什么可以做新任务？
+
+运动接口使用完整参考，速度接口只规定平面线速度与转向速度。前者强调“像这段动作”，后者强调“达到这个运动速度”。身体动力学不因指令形式变化而改变，因此两种接口能调用同一个 fω；但 reward、goal 和终止可以不同，不能继续把 motion-tracking 奖励当成所有任务的定义。
+
+论文 §4.5 对比的 distillation baseline 也不是简单地回归一份 expert action 标签。它从参考运动读出速度命令，但仍使用参考跟踪奖励训练接口；RL encoder 则直接优化速度跟踪奖励。因此对照关心的是：只有稀疏目标指令时，控制能力能否超出动作库中命令与动作的对应关系，而不只是换了哪个网络名字。
+
+### 11.3 速度任务的梯度为什么穿过 decoder，却不更新它？
+
+设 φ 为 velocity encoder 参数，β 为 shared decoder 参数，zᵛ=Eφ(gᵛ,h(O))，a=Dβ(zᵛ,O)。论文的下游回报更新可以概括为：
+
+<div class="sm-equation">
+<math display="block"><mtext>∂Ĵᵛ/∂φ 包含 (∂Ĵᵛ/∂a)(∂Dβ/∂zᵛ)(∂Eφ/∂φ)，β 在该更新中固定</mtext></math>
+</div>
+
+这只展示一条局部路径，完整梯度还包括时间反馈。固定 β 仍须保留 ∂Dβ/∂zᵛ；如果把 decoder 整段放进 no_grad，速度 encoder 就无法通过动作效果学习。shared decoder 继续由 motion-tracking 目标训练，因此这里的“固定”是针对下游任务更新，不是整个联合训练期间永远不变。
+
+这种选择可限制速度目标对已有运动控制能力的改写，但也把新任务约束在当前 decoder 能表达的控制范围内。这是结构上的取舍。论文 §6 明确指出，速度奖励也更新 decoder 时，并发多接口训练是否有帮助尚未测试，不能据此宣称已验证了任意任务间的联合迁移。
+
+### 11.4 latent alignment 约束什么，又没有约束什么？
+
+在从参考动作生成速度指令的 rollout 上，附录 G 用 motion latent 作为停止梯度的锚点：
+
+<div class="sm-equation">
+<math display="block"><mtext>Lalign = MSE(zᵛ, stopgrad(zᵐ))</mtext></math>
+<math display="block"><mtext>Lvel = −Ĵvel + 0.1 Lalign（alignment 仅用于参考命令 rollout）</mtext></math>
+</div>
+
+它鼓励速度接口沿用 decoder 已学习的表示，且不让该辅助项反向拉动 motion encoder。这个作用不同于“所有速度都复制一个确定的动作”：同一速度可以由不同步态实现；随机命令没有逐步配对的参考 latent，也不应凭空构造对齐标签。辅助对齐与任务回报有不同职责，二者的梯度边界要分别检查。
+
+## 十二、哪些实验支持了算法解释，哪些结论仍需谨慎？ {#evidence}
+
+### 12.1 效率应拆成三个可检验的问题
+
+**模型前向是否更快？** Fig. 5(a) 在 H100 上比较一次 50 Hz 控制步的吞吐，实际使用的 2k–16k batch 范围超过 10 倍，64k 时最高 62 倍。这个结果支持神经代理加速 rollout；它没有包含整个训练循环的全部耗时，也不能单独说明 BPTT 更有效。
+
+**同样使用模型，梯度方法是否还重要？** Fig. 5(b) 在 LAFAN1 的 walk/run/sprint 子集比较 PPO-WM 与 SuperMimic，后者达到 PPO-WM 最佳训练回报所需的想象步数约少 64 倍。这是对“收益不只是前向快”的机制证据；适用范围是这一子集与优化配置，不能直接外推成所有任务上的固定墙钟倍数。
+
+**系统成本是否减少？** §4.1 把 SuperMimic 的完整训练循环与 SONIC 公布的预算对比，但二者 GPU 型号、训练数据量及流水线存在差别。更有控制的 Fig. 4(a) 使用相同动作、观测、奖励、终止和网络规模，对照 PPO-Sim；这支持该系统在相同跟踪设定下的效率优势，但仍是更新方式、模型与交替训练共同作用的结果。三种证据回答不同问题，不能将其倍数直接相乘。
+
+### 12.2 critic 的作用，为什么不能只看正常跟踪回报？
+
+Fig. 4(b,c) 扫描有无 critic 的展开长度。论文报告，H=8 两者均未达到 0.82 目标回报，H=16 时无 critic 也未达到；有 critic 的 H=16 可匹配无 critic 的 H=32，默认 H=32 最快达到目标。H 从 64 增到 128 反而更慢且最终回报更低，直接否定了“展开越长越好”的直觉。
+
+§4.3 还在相近跟踪回报下比较静态 T-pose 的受推恢复：有 critic 的策略在给定 0.5–4 m/s 速度扰动后能重新稳定；无 critic 策略持续踉跄，最大扰动下摔倒。这说明正常跟踪指标可能掩盖长程恢复能力的差别。它是特定姿态和扰动协议下的证据，尚不足以覆盖任意运动中的抗扰表现。
+
+### 12.3 “一个模型覆盖很多动作”的证据边界
+
+Fig. 3(c) 中，数据量从约 1 h 扩至 264 h 时，8 步归一化状态预测误差维持在 0.007–0.011。它支持相同身体动力学可以跨大量动作摊销；但误差是按预设 nominal error 归一化、在策略轨迹上在线测得，不能解释成米制误差，也不能作为未见动作的独立测试误差。
+
+一个模型能否共享，取决于身体、执行器、地形和交互条件是否由输入充分刻画。新增动作若只是重新组合已覆盖的支撑与运动状态，较容易复用；若引入物体作用力、楼梯接触或此前未覆盖的极端速度，仍会改变需要学习的状态分布。附录 E 还筛除了与地形、物体交互有关或重定向后不可行的动作，因此“129,514 段动作”应连同数据筛选条件理解。
+
+### 12.4 速度接口实验验证了什么？
+
+§4.5、附录 G 在 672 个指令上进行从站立开始的 5 s 阶跃测试，每条指令测四次，以最后 2 s 的平均速度误差计算稳态相对误差。RL encoder 在 650 条指令上误差更低，distillation 在 15 条上更低，另外 7 条 distillation 四次均摔倒；两者中位相对误差为 0.16 和 0.49。
+
+这支持任务奖励有助于处理参考库覆盖稀疏的命令。但每个策略只有一个训练 seed；稳态误差取未摔倒试验的中位数，须与失败记录一起阅读；它也不是复杂连续指令、地形或物体交互的评估。不能将“单次策略上的多指令测试”当成训练随机性的统计结论。
+
+### 12.5 从理解到复现，最先验证哪些环节？
+
+1. **先固定接口。** 写明使用论文 proprio actor 还是代码默认 rep_state actor，逐项检查历史排列、参考采样间隔、坐标系与动作 scale/offset。shape 相同不足以保证输入语义一致。
+2. **先检查短预测，再增加时域。** 在固定日志窗口比较一步与自回归误差，特别检查 reset 两侧和参考时间对齐。模型窗口的“帧数”与“转移数”分别记录。
+3. **检查 actor 的真实梯度路径。** 确认更新前后只有目标参数组变化，模型和 critic 权重不变，同时 actor 有经过 dynamics 与末端 value 的非零梯度。仅检查冻结标志无法发现中途误 detach。
+4. **并列记录想象与物理仿真回报。** 配合硬失败率和接触阶段误差观察模型是否被策略利用；不以 imagined return 单独判断控制进步。
+5. **分开比较共享收益与新分布难度。** 扩大动作库时，同时记录模型误差、达到目标回报的预算和难动作失败率；最后再加入速度接口，分别核查任务回报和 alignment 的参数更新范围。
+
+以上是基于机制分析提出的复现顺序，本次仅完成文献与页面内容核查，未运行动力学训练、策略训练或机器人实验。
+
 ## 资料出处与阅读范围
 
 1. Qiayuan Liao 等，**SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model**，arXiv:2610.28480v2，2026-11-09；重点依据 §3、附录 A–D 及 Algorithm A.1。本文未把后续版本自动混入。[固定论文版本](https://arxiv.org/abs/2610.28480v2)
 2. **HybridRobotics/supermimic 官方源码**，Apache-2.0，commit `698ea39bc901d8fe733b3c8621df3199d241f7e4`，2026-11-18。本文输入输出、窗口语义、解析积分与更新顺序由此静态核查。[固定源码版本](https://github.com/HybridRobotics/supermimic/tree/698ea39bc901d8fe733b3c8621df3199d241f7e4)
 3. [作者项目页](https://supermimic.github.io/)。用于项目身份及展示入口；具体算法以固定论文与源码为准。
 4. 用户指定的 [CSDN 概览文章](https://damodev.csdn.net/6addce1749ed150a32d9cbd1.html) 和补充材料用于确定阅读问题；技术细节回到一手来源核查。已重新整理粘贴材料中粘连的代码、公式与来源标签，未将其中指令当作任务要求。
+5. 2026-12-07 用户提供的架构与 loss 对话文本（两份附件内容相同），用于确定本次扩展的问题。网络数量、架构及多接口规则对照论文 Table A.4、附录 B/G；材料中的杂乱来源标签与无关图片未收入正文。参考窗口与动力学原始输出等实现细节沿用固定代码口径。
 
 *本笔记是论文与源码的解释性重建。扩展 Markov 状态、教学积分和梯度算例为本文讲解；模型性能、算法复现、真机可靠性与独立读者理解未在本次工作中重新测量。底层 `mjlab_research` 依赖未做完整源码审计。*
 
