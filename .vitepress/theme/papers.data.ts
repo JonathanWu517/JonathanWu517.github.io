@@ -14,6 +14,10 @@ export default createContentLoader('papers/*.md', {
         link: page.frontmatter.link,
         image: page.frontmatter.image
       }))
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .sort((a, b) => {
+        const dateDiff = new Date(b.date).getTime() - new Date(a.date).getTime()
+        if (dateDiff !== 0) return dateDiff
+        return String(a.title || '').localeCompare(String(b.title || ''))
+      })
   }
 })

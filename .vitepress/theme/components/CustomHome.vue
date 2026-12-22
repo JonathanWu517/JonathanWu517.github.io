@@ -3,11 +3,13 @@ import { computed } from 'vue'
 import { useData } from 'vitepress'
 import { data as posts } from '../posts.data'
 import { data as honorsRaw } from '../honors.data'
+import { data as papersRaw } from '../papers.data'
 
 const { frontmatter } = useData()
 
 const blogCount = computed(() => posts.length)
 const honorCount = computed(() => honorsRaw.filter(h => h.url !== '/honors/').length)
+const paperCount = computed(() => papersRaw.length)
 const latestInternship = posts.find(p => p.category === 'internship')?.url
 
 function itemLink(link?: string) {
@@ -71,7 +73,7 @@ function itemLink(link?: string) {
     <section class="home-stats-section" v-if="frontmatter.stats?.length">
       <div class="home-stats">
         <div class="home-stat" v-for="(stat, idx) in frontmatter.stats" :key="stat.label">
-          <span class="stat-value">{{ idx === 0 ? blogCount : idx === 3 ? honorCount : stat.value }}</span>
+          <span class="stat-value">{{ idx === 0 ? blogCount : idx === 2 ? paperCount : idx === 3 ? honorCount : stat.value }}</span>
           <span class="stat-label">{{ stat.label }}</span>
         </div>
       </div>

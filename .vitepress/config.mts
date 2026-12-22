@@ -86,6 +86,8 @@ export default defineConfig({
     ['meta', { property: 'og:description', content: 'Personal website, portfolio, and blog.' }],
     ['link', { rel: 'preload', href: '/school-bg.png', as: 'image' }],
     ['link', { rel: 'preload', href: '/school-badge.png', as: 'image' }],
+    ['link', { rel: 'preload', href: '/school-bg-sdu.jpg', as: 'image' }],
+    ['link', { rel: 'preload', href: '/school-badge-sdu.svg', as: 'image' }],
     ['script', {}, `
       (function(){
         var key='__vp_scroll';
